@@ -1,0 +1,4 @@
+block drop out quick on en0 inet proto udp from any to any port = 53 label "cxwifi534u"
+block drop out quick on en0 inet proto tcp from any to any port = 53 label "cxwifi534t"
+block drop out quick on en0 inet6 proto udp from any to any port = 53 label "cxwifi536u"
+block drop out quick on en0 inet6 proto tcp from any to any port = 53 label "cxwifi536t"

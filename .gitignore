@@ -1,0 +1,14 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+报告/
+首次准备记录.json
+*.pcap
+*.pcapng
+observations.tsv
+capture-*.txt
+capture-health.json
+baseline.json
+result-*.json
+*.log
