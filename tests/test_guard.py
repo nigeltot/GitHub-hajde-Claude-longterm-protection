@@ -1,5 +1,6 @@
 """Offline regression tests. All names and packets here are synthetic fixtures."""
 from copy import deepcopy
+import hashlib
 from pathlib import Path
 import plistlib
 import runpy
@@ -79,7 +80,15 @@ class AcceptanceEvidence(unittest.TestCase):
 class InstalledAssets(unittest.TestCase):
     def test_exact_package_and_service(self):
         data = MANAGE['package']()
-        self.assertEqual(len(data), 3)
+        names = ('service.sh', 'rules.pf', 'local.wifi-dns-guard.plist', 'connectivity.py', 'recovery.py')
+        self.assertEqual(MANAGE['ASSETS'], names)
+        self.assertEqual(tuple(hashlib.sha256(blob).hexdigest() for blob in data), MANAGE['PINNED'])
+        self.assertEqual(len(data), len(names))
+        self.assertEqual(MANAGE['V1_PINNED'], (
+            'ef73d91f27e4ddb1778daf71ced4b2f50927766079478e59d4520bba310ee337',
+            'db8277909ab30ec23e73bf9905f8345908ab61e67c6dcbf7a70ca4955bc3847b',
+            'db50077a18e249c6bf9f9985eaecd3eb5e2a9af93e8cbdfdbc6ff28c30a99c7d',
+        ))
         info = plistlib.loads(data[2])
         self.assertEqual(info['ProgramArguments'], [
             '/Library/PrivilegedHelperTools/local.wifi-dns-guard/service.sh','run'])

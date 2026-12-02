@@ -104,10 +104,10 @@ def read_exact(sock, length, deadline):
     return bytes(data)
 
 
-def direct(phase, protocol, address):
-    name = generated(phase, 'direct' + protocol)
+def direct(phase, protocol, address, *, local_control=False):
+    name = ('sr-guard-'+secrets.token_hex(12)+'.invalid.' if local_control else generated(phase, 'direct' + protocol))
     start = time.time()
-    deadline = time.monotonic() + DEADLINE
+    deadline = time.monotonic() + (1.2 if local_control else DEADLINE)
     result = dict(name=name, protocol=protocol, transport_family=4, start=start, responded=False, attempted=False)
     try:
         address = str(ipaddress.IPv4Address(address))
@@ -119,6 +119,8 @@ def direct(phase, protocol, address):
         with socket.socket(socket.AF_INET, kind) as s:
             bound_timeout(s, deadline)
             s.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, socket.if_nametoindex('en0'))
+            if local_control:
+                s.setsockopt(socket.IPPROTO_IP,socket.IP_TTL,1)
             result['attempted'] = True
             s.connect((address, 53))
             bound_timeout(s, deadline)
@@ -137,6 +139,8 @@ def direct(phase, protocol, address):
                 result['rcode'] = flags & 15
     except (OSError, ValueError, EOFError, struct.error) as e:
         result['error'] = type(e).__name__
+        if local_control:
+            result['errno'] = e.errno if isinstance(e,OSError) else None
     result['end'] = time.time()
     return result
 
@@ -161,8 +165,11 @@ def route_context(address):
         vpn.splitlines()[:1] == ['Connected'] and len(tunnel_names) == 1 and interface in tunnel_names))
 
 
-def https(host):
+def https(host, healthy_control=False):
     start = time.time()
+    connect,maximum=(8,12) if healthy_control else (4,5)
+    timing=('namelookup','connect','appconnect','starttransfer','total')
+    fmt='%{http_code}|%{remote_ip}|'+'|'.join('%{time_'+k+'}' for k in timing)
     address = PINNED[host]
     if not ipaddress.IPv4Address(address).is_global:
         raise ValueError('HTTPS control must use a public IPv4 endpoint')
@@ -172,10 +179,13 @@ def https(host):
     try:
         result['attempted'] = True
         p = subprocess.run(['/usr/bin/curl', '-q', '--noproxy', '*', '--proto', '=https', '--http1.1',
-                            '--resolve', f'{host}:443:{address}', '--connect-timeout', '4', '--max-time', '5',
-                            '-s', '-o', '/dev/null', '-w', '%{http_code}|%{remote_ip}', f'https://{host}/'],
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=6)
-        code, _, remote = p.stdout.strip().partition('|')
+                            '--resolve', f'{host}:443:{address}', '--connect-timeout', str(connect), '--max-time', str(maximum),
+                            '-s', '-o', '/dev/null', '-w', fmt, f'https://{host}/'],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=maximum+1)
+        values=p.stdout.strip().split('|')
+        code,remote=(values+['',''])[:2]
+        if len(values)==2+len(timing) and all(re.fullmatch(r'[0-9]{1,3}\.[0-9]{1,6}',v) for v in values[2:]):
+            result['timings_ms']={name:round(float(v)*1000) for name,v in zip(timing,values[2:])}
         result.update(rc=p.returncode, http=code, pin_ok=remote == address)
     except (OSError, subprocess.TimeoutExpired) as e:
         result['error'] = type(e).__name__
@@ -184,7 +194,8 @@ def https(host):
 
 
 def main():
-    if len(sys.argv) != 2 or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,24}', sys.argv[1]):
+    healthy_control=len(sys.argv)==3 and sys.argv[2]=='--healthy'
+    if (len(sys.argv)!=2 and not healthy_control) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,24}', sys.argv[1]):
         sys.exit('Expected one phase name (lowercase letters, digits and hyphens).')
     phase = sys.argv[1]
     target = ROOT / f'result-{phase}.json'
@@ -204,7 +215,7 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
         queries = [pool.submit(system_query,phase,i,rr) for i,rr in enumerate(('A','AAAA','TXT','SOA')*2)]
         forced = [pool.submit(direct,phase,proto,address) for proto in ('udp','tcp')] if address else []
-        pages = [pool.submit(https,h) for h in PINNED]
+        pages = [pool.submit(https,h,healthy_control) for h in PINNED]
         result = dict(phase=phase,start=start,system=[f.result() for f in queries],
                       direct=[f.result() for f in forced],https=[f.result() for f in pages],end=time.time())
     if not address:

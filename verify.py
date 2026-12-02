@@ -41,9 +41,11 @@ def ready(endpoint):
     return state, peers
 
 
-def probe(phase):
-    subprocess.run([sys.executable, '-I', '-B', str(HERE / 'probe.py'), phase],
-                   stdin=subprocess.DEVNULL, check=True, timeout=14)
+def probe(phase, *, healthy_control=False):
+    args=[sys.executable,'-I','-B',str(HERE/'probe.py'),phase]
+    if healthy_control:
+        args.append('--healthy')
+    subprocess.run(args,stdin=subprocess.DEVNULL,check=True,timeout=22 if healthy_control else 14)
     return json.loads((HERE / ('result-' + phase + '.json')).read_text())
 
 
@@ -280,29 +282,12 @@ def main():
         state, peers = ready(module('endpoint'))
         print('只读预检通过。Wi-Fi 开，小火箭已连接，包括所有网络开；候选上游数', len(peers))
         return 0
-    if not sys.stdin.isatty():
-        sys.exit('请在这台 Mac 的终端运行。')
-    if len(sys.argv) == 3 and sys.argv[1] in ('--worker', '--guard-worker'):
-        if HERE.parent != Path('/private/tmp') or not HERE.name.startswith('dns-wifi-run-') or HERE.stat().st_uid != os.getuid() or HERE.stat().st_mode & 0o077:
-            sys.exit('临时目录校验失败。')
-        def stop(signum, frame):
-            raise KeyboardInterrupt()
-        for sig in (signal.SIGHUP, signal.SIGTERM):
-            signal.signal(sig, stop)
-        return worker(Path(sys.argv[2]), guard_only=sys.argv[1] == '--guard-worker')
     if sys.argv[1:] not in ([], ['--guard-only']):
-        sys.exit('使用 --check 做只读预检，--guard-only 做单次保护复验，或不加参数做完整对照。')
-    work = Path(tempfile.mkdtemp(prefix='dns-wifi-run-', dir='/private/tmp'))
-    try:
-        for name in COMPONENTS:
-            shutil.copyfile(HERE / name, work / name)
-        results = HERE / '报告'
-        results.mkdir(mode=0o700, exist_ok=True)
-        report = results / ('验收-' + datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + work.name[-5:] + '.json')
-        flag = '--guard-worker' if sys.argv[1:] == ['--guard-only'] else '--worker'
-        os.execv(sys.executable, [sys.executable, '-I', '-B', str(work/'verify.py'), flag, str(report)])
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+        sys.exit('使用 --check 做只读预检；实际验证统一从独立本地看门狗启动。')
+    if not sys.stdin.isatty():
+        sys.exit('请在本机终端运行独立看门狗试验。')
+    runner = HERE / '长期保护' / 'trial_watchdog.py'
+    return subprocess.call([sys.executable, '-I', '-B', str(runner), '--trial'])
 
 
 if __name__ == '__main__':

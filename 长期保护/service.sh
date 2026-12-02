@@ -56,7 +56,7 @@ prepare_owner() {
     [[ $old =~ ^local\.wifi-dns-guard-v1\ [A-Fa-f0-9-]{36}$ ]] || return 1
     [[ -z $current ]] || rules_match "$current" || return 1
     # Kernel references from a previous boot must never be released or reused.
-    /bin/rm -f "$STATE/reference" "$STATE/pending" || return 1
+    /bin/rm -f "$STATE/reference" "$STATE/pending" "$STATE/health.json" "$STATE/health.new" || return 1
   else
     [[ -z $current && ! -e $STATE/reference && ! -e $STATE/pending ]] || return 1
   fi
@@ -181,16 +181,17 @@ cleanup() {
       fi
     fi
   fi
-  /bin/rm -f "$STATE/owner" "$STATE/owner.new" "$STATE/pending" "$STATE/reference" "$STATE/lock" &&
+  /bin/rm -f "$STATE/health.json" "$STATE/health.new" "$STATE/owner" "$STATE/owner.new" "$STATE/pending" "$STATE/reference" "$STATE/lock" &&
     /bin/rmdir "$STATE"
 }
 run() {
-  local last='' nap stop=0
+  local last='' nap stop=0 monitor='' restart_at=0
   if [[ ! -e $STATE && ! -L $STATE ]]; then /bin/mkdir -m 700 "$STATE" || return 1; fi
   valid_dir && lock_state 0 && prepare_owner || { echo 'unable to claim private DNS guard state' >&2; return 1; }
   # SIGTERM may mean relaunch or shutdown. Preserve the owned anchor and
   # reference; only the explicit bootout+cleanup sequence uninstalls them.
   trap 'stop=1' TERM INT HUP
+  trap 'if [[ -n $monitor ]] && ((!stop)); then kill -USR1 "$monitor" 2>/dev/null || :; fi' USR1
   while (( !stop )); do
     REASON=''
     if reconcile; then REASON=ready; fi
@@ -199,18 +200,39 @@ run() {
       /usr/bin/logger -t local.wifi-dns-guard "$REASON"
       last=$REASON
     fi
+    # Internet checks have a separate bounded worker and never delay PF reconciliation.
+    if [[ -n $monitor ]] && ! kill -0 "$monitor" 2>/dev/null; then
+      wait "$monitor" 2>/dev/null || :
+      monitor=''
+      /usr/bin/logger -t local.wifi-dns-guard 'connectivity monitor exited; retry delayed'
+      restart_at=$((SECONDS + 120))
+    fi
+    if [[ $REASON == ready && -z $monitor ]] && ((SECONDS >= restart_at && !stop)); then
+      ( trap '' USR1; exec /usr/bin/python3 -I -B /Library/PrivilegedHelperTools/local.wifi-dns-guard/recovery.py --monitor ) 9>&- &
+      monitor=$!
+    fi
+    if [[ $REASON != ready && -n $monitor ]]; then
+      kill -TERM "$monitor" 2>/dev/null || :
+      wait "$monitor" 2>/dev/null || :
+      monitor=''
+    fi
     (( stop )) && break
     /bin/sleep 10 9>&- & nap=$!
-    wait "$nap"
+    while ((!stop)) && kill -0 "$nap" 2>/dev/null; do wait "$nap" 2>/dev/null || :; done
     if (( stop )); then kill "$nap" 2>/dev/null || :; wait "$nap" 2>/dev/null || :; fi
   done
+  if [[ -n $monitor ]]; then
+    kill -TERM "$monitor" 2>/dev/null || :
+    wait "$monitor" 2>/dev/null || :
+  fi
 }
 
 [[ $EUID == 0 ]] || { echo 'This service operation requires administrator authorization.' >&2; exit 1; }
 BOOT=$(read_boot) && [[ $BOOT =~ ^[A-Fa-f0-9-]{36}$ ]] || { echo 'Cannot identify OS boot session.' >&2; exit 1; }
 case "${1:-}" in
   run) run ;;
-  status) status ;;
+  pf-only) status ;;
+  status) status || exit 1; /usr/bin/python3 -I -B /Library/PrivilegedHelperTools/local.wifi-dns-guard/recovery.py --status || echo "health: monitor state unavailable" ;;
   cleanup) cleanup ;;
   *) echo 'Usage: service.sh run|status|cleanup' >&2; exit 2 ;;
 esac

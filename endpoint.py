@@ -159,6 +159,16 @@ def outer_peers():
             raise RuntimeError('Hostname cannot be associated with a unique uncommon outer port')
     elif not literal.is_global or literal.is_multicast:
         raise RuntimeError('Outer endpoint is not a public unicast address')
+    candidates = established_outer_peers(port, literal)
+    if selected != _uuid(_prefs()[SELECTED]) or (host, port, uses) != _outer_config(selected):
+        raise RuntimeError('Selected upstream changed during preflight')
+    return candidates
+
+
+def established_outer_peers(port, literal=None):
+    """Inspect only kernel socket/route inventory for a previously enrolled outer port."""
+    if type(port) is not int or not 1 <= port <= 65535 or port in (53, 853):
+        raise RuntimeError('Ineligible upstream port')
     addrs = set()
     for value in re.findall(r'^\s*inet6?\s+(\S+)', _read(['/sbin/ifconfig', 'en0']), re.M):
         addrs.add(ipaddress.ip_address(value.split('%', 1)[0]))
@@ -193,8 +203,6 @@ def outer_peers():
         candidates.add((src, dst, port))
     if not 1 <= len(candidates) <= 6:
         raise RuntimeError('No bounded set of established outer connections')
-    if selected != _uuid(_prefs()[SELECTED]) or (host, port, uses) != _outer_config(selected):
-        raise RuntimeError('Selected upstream changed during preflight')
     return sorted(candidates, key=lambda x: (x[0].version, int(x[0]), int(x[1]), x[2]))
 
 
