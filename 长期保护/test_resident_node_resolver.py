@@ -16,6 +16,8 @@ HOST='test-node.example'
 IP='8.8.8.8'
 FP='a'*64
 BIND='c'*64
+SERVICE='a'*64
+HOTSPOT='d'*64
 PORT=28743
 GEN='1'*24
 # Synthetic boot IDs. No actual machine identifier is needed by these tests.
@@ -41,7 +43,7 @@ class ResidentTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path=Path(tmp.name).resolve()
         self.identity=self.enter(patch.object(r,'identity',return_value=(HOST,FP,PORT)))
-        self.binding=self.enter(patch.object(r,'runtime_binding',return_value=BIND))
+        self.binding=self.enter(patch.object(r,'runtime_path',return_value=(SERVICE,BIND)))
         self.enter(patch.object(r,'boot_id',return_value=BOOT))
         self.proof=dict(host=HOST,fingerprint=FP,ip=IP,outer_port=PORT,binding=BIND,observed_at=time.time()-10,
                         observed_mono=r.boot_seconds()-10,boot=BOOT,generation=GEN)
@@ -59,7 +61,7 @@ class ResidentTests(unittest.TestCase):
         worker=r.Resident(self.path,0)
         self.assertEqual(rcode(worker.answer(query(),'udp')),0)
         self.assertEqual(rcode(worker.answer(query(kind=28),'tcp')),0)
-        self.binding.return_value='b'*64
+        self.binding.return_value=(SERVICE,'b'*64)
         self.assertEqual(rcode(worker.answer(query(),'udp')),2)
         self.assertEqual(rcode(worker.answer(query('other.example'),'udp')),5)
         self.assertEqual(worker.counts['udp_a_answer'],1)
@@ -231,7 +233,7 @@ class ResidentTests(unittest.TestCase):
         with patch.object(r,'verified',side_effect=RuntimeError('no')):
             worker.refresh()
         self.assertEqual(old,r.read_json(self.path/'cache.json'))
-        with patch.object(r,'verified',return_value={**self.proof,'observed_at':time.time(),'generation':'2'*24}):
+        with patch.object(r,'verified',return_value={**self.proof,'observed_at':time.time(),'generation':'2'*24,'service_key':SERVICE}):
             worker.refresh()
         self.assertEqual(r.read_json(self.path/'cache.json')['proof']['generation'],'2'*24)
         self.assertEqual((self.path/'cache.json').stat().st_mode&0o777,0o600)
@@ -278,7 +280,7 @@ class ResidentTests(unittest.TestCase):
     def test_cache_write_failure_does_not_publish_a_new_proof(self):
         self.save()
         worker=r.Resident(self.path,0)
-        new={**self.proof,'observed_at':time.time(),'generation':'2'*24}
+        new={**self.proof,'observed_at':time.time(),'generation':'2'*24,'service_key':SERVICE}
         with patch.object(r,'verified',return_value=new),patch.object(r,'write_json',side_effect=OSError('private')):
             worker.refresh()
         status=worker.record()
@@ -321,10 +323,10 @@ class ResidentTests(unittest.TestCase):
             self.assertEqual(status['readiness_reason'],reason)
             self.assertNotIn('private-detail',json.dumps(status))
         self.binding.side_effect=None
-        self.binding.return_value='d'*64
+        self.binding.return_value=('b'*64,HOTSPOT)
         self.assertEqual(worker.record()['readiness_reason'],'enrolled-network-mismatch')
         self.assertEqual(rcode(worker.answer(query(),'tcp')),2)
-        self.binding.return_value=BIND
+        self.binding.return_value=(SERVICE,BIND)
         self.assertEqual(worker.record()['readiness_reason'],'ready')
 
     def test_legacy_enrollment_requires_interactive_confirmation(self):
@@ -334,6 +336,86 @@ class ResidentTests(unittest.TestCase):
         self.assertEqual(worker.record()['readiness_reason'],'legacy-enrollment-requires-reseed')
         worker.refresh()
         self.assertFalse(worker.record()['ready'])
+
+    def test_roaming_serves_exact_host_over_loopback_udp_and_tcp_without_renewing(self):
+        self.proof['service_key']=SERVICE
+        self.save()
+        self.binding.return_value=(SERVICE,HOTSPOT)
+        with r.Resident(self.path,0) as worker:
+            original=r.read_json(self.path/'cache.json')['proof']
+            def exchange(packet,tcp):
+                typ=r.socket.SOCK_STREAM if tcp else r.socket.SOCK_DGRAM
+                with r.socket.socket(r.socket.AF_INET,typ) as sock:
+                    sock.settimeout(2)
+                    sock.connect(('127.0.0.1',worker.port))
+                    if tcp:
+                        sock.sendall(len(packet).to_bytes(2,'big')+packet)
+                        end=time.monotonic()+2
+                        size=int.from_bytes(r.dns.recv_exact(sock,2,end),'big')
+                        return r.dns.recv_exact(sock,size,end)
+                    sock.sendall(packet)
+                    return sock.recv(512)
+            for tcp in (False,True):
+                reply=exchange(query(),tcp)
+                self.assertEqual(rcode(reply),0)
+                self.assertEqual(reply[-4:],ipaddress.IPv4Address(IP).packed)
+                self.assertEqual(r.dns.DNS.unpack_from(exchange(query(kind=28),tcp))[3],0)
+                self.assertEqual(rcode(exchange(query('other.example'),tcp)),5)
+                self.assertEqual(rcode(exchange(query(kind=16),tcp)),5)
+            row=worker.record()
+            self.assertFalse(row['ready'])
+            self.assertTrue(row['bootstrap_only'])
+            self.assertEqual(row['readiness_reason'],'roaming-bootstrap-only')
+            self.assertEqual(original,r.read_json(self.path/'cache.json')['proof'])
+
+    def test_roaming_does_not_extend_expiry_or_allow_different_service(self):
+        self.proof['service_key']=SERVICE
+        self.save()
+        worker=r.Resident(self.path,0)
+        self.binding.return_value=(SERVICE,HOTSPOT)
+        with patch.object(r,'boot_seconds',return_value=self.proof['observed_mono']+r.MAX_AGE-2.5):
+            reply=worker.answer(query(),'udp')
+            self.assertEqual(int.from_bytes(reply[-10:-6],'big'),2)
+        with patch.object(r,'boot_seconds',return_value=self.proof['observed_mono']+r.MAX_AGE):
+            self.assertEqual(rcode(worker.answer(query(),'tcp')),2)
+            self.assertEqual(worker.record()['readiness_reason'],'proof-expired')
+        self.binding.return_value=('b'*64,HOTSPOT)
+        self.assertEqual(rcode(worker.answer(query(),'udp')),2)
+        with patch.object(r,'peer_snapshot') as peer_read:
+            worker.refresh()
+            peer_read.assert_not_called()
+        self.assertEqual(r.read_json(self.path/'cache.json')['proof'],self.proof)
+
+    def test_migration_and_roaming_require_fresh_full_proof_before_commit(self):
+        self.save()
+        worker=r.Resident(self.path,0)
+        topology=({'tunnel_if':'utun1'},None,None)
+        with patch.object(r,'peer_snapshot',return_value=peer()),patch.object(r.connect,'topology',return_value=topology),patch.object(
+                r.connect,'curl',return_value={'ok':True}) as curl:
+            worker.refresh()
+            old=r.read_json(self.path/'cache.json')['proof']
+            self.assertEqual((old['service_key'],old['binding']),(SERVICE,BIND))
+            self.binding.return_value=(SERVICE,HOTSPOT)
+            curl.return_value={'ok':False}
+            worker.refresh()
+            self.assertFalse(worker.record()['ready'])
+            self.assertEqual(r.read_json(self.path/'cache.json')['proof'],old)
+            curl.return_value={'ok':True}
+            # Even after both TLS probes pass a second handover at commit cancels the new proof.
+            self.binding.side_effect=[(SERVICE,HOTSPOT),(SERVICE,HOTSPOT),(SERVICE,BIND)]
+            worker.refresh()
+            self.assertEqual(r.read_json(self.path/'cache.json')['proof'],old)
+            self.binding.side_effect=None
+            worker.refresh()
+            new=r.read_json(self.path/'cache.json')['proof']
+            self.assertTrue(worker.record()['ready'])
+            self.assertNotEqual(new['generation'],old['generation'])
+            self.assertEqual((new['service_key'],new['binding'],new['ip']),(SERVICE,HOTSPOT,IP))
+            self.assertGreater(new['observed_at'],old['observed_at'])
+            self.assertEqual(rcode(r.Resident(self.path,0).answer(query(),'tcp')),0)
+            self.binding.return_value=(SERVICE,BIND)
+            self.assertTrue(worker.record()['bootstrap_only'])
+        self.identity.assert_not_called()
 
     def test_real_loopback_readiness_probes_never_answer_original_name(self):
         self.save()

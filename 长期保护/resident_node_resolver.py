@@ -26,7 +26,9 @@ import time
 
 HERE = Path(__file__).resolve().parent
 MAX_AGE = 24 * 3600
+ANSWER_TTL = 8
 REFRESH = 600
+ROAM_RETRY = 15
 HEARTBEAT = 2
 PROOF_WINDOW = 45
 MIN_ROUND_BUDGET = 16
@@ -136,7 +138,7 @@ def identity():
     return host,hashlib.sha256(raw).hexdigest(),port
 
 
-def runtime_binding():
+def runtime_path():
     # scutil's enabled VPN service survives disconnect/start transitions. The
     # Wi-Fi signature uses local kernel inventory, including the router MAC.
     # Nothing here performs DNS or tries to reach the router.
@@ -155,7 +157,22 @@ def runtime_binding():
     require(len(set(rows))==1,'wifi-router-identity-unavailable')
     mac=bytes(int(x,16) for x in rows[0].split(':'))
     require(any(mac) and not mac[0]&1,'wifi-router-identity-invalid')
-    return hashlib.sha256((service_id+'|en0|'+router+'|'+mac.hex()).encode('ascii')).hexdigest()
+    service=hashlib.sha256((service_id+'|en0').encode('ascii')).hexdigest()
+    binding=hashlib.sha256((service_id+'|en0|'+router+'|'+mac.hex()).encode('ascii')).hexdigest()
+    return service,binding
+
+
+def runtime_binding():
+    # Managers use the exact network signature to check a committed observation.
+    return runtime_path()[1]
+
+
+def same_service(proof,service,binding):
+    # Historic proofs have no portable service key. Upgrade them only on the
+    # very same network on which the old implementation verified the tunnel.
+    if 'service_key' in proof:
+        return proof['service_key']==service
+    return proof.get('binding')==binding
 
 
 def boot_id():
@@ -239,12 +256,12 @@ def verified(expected=None,expected_ip=None,enrolled=None,evidence=None,on_stage
             on_stage(checks)
         require(checks['phase']!='proof-deadline','proof-deadline')
     stage('network-binding')
-    binding=runtime_binding()
+    service,binding=runtime_path()
     if enrolled is None:
         stage('node-identity')
         host,fingerprint,outer_port=identity()
     else:
-        require(binding==enrolled.get('binding'),'network-binding-changed')
+        require(same_service(enrolled,service,binding),'network-binding-changed')
         host,fingerprint,outer_port=(enrolled[k] for k in ('host','fingerprint','outer_port'))
     require(expected is None or fingerprint==expected,'node-changed')
     port=outer_port if enrolled is not None else None
@@ -259,7 +276,7 @@ def verified(expected=None,expected_ip=None,enrolled=None,evidence=None,on_stage
     def confirm_original(side,record=None):
         stage('tunnel-'+side)
         current,new_proxy,error=connect.topology()
-        require(not error and current==before and new_proxy==proxy and runtime_binding()==binding and
+        require(not error and current==before and new_proxy==proxy and runtime_path()==(service,binding) and
                 (enrolled is not None or identity()==(host,fingerprint,outer_port)),'network-changed-during-proof')
         if record is not None:
             record['binding_verified']=True
@@ -293,7 +310,7 @@ def verified(expected=None,expected_ip=None,enrolled=None,evidence=None,on_stage
     checks['same_endpoint']=expected_ip is not None and ip==expected_ip
     boot=boot_id()
     stage('peer-after')
-    return dict(host=host,fingerprint=fingerprint,ip=ip,outer_port=outer_port,binding=binding,observed_at=time.time(),
+    return dict(host=host,fingerprint=fingerprint,ip=ip,outer_port=outer_port,binding=binding,service_key=service,observed_at=time.time(),
                 observed_mono=boot_seconds(),boot=boot,generation=secrets.token_hex(12))
 
 
@@ -317,6 +334,9 @@ def valid_proof(proof):
     if 'binding' in proof or 'outer_port' in proof:
         require(re.fullmatch('[a-f0-9]{64}',proof['binding']) and type(proof['outer_port']) is int and
                 1024<=proof['outer_port']<=65535,'invalid-runtime-enrollment')
+    if 'service_key' in proof:
+        require('binding' in proof and 'outer_port' in proof and
+                re.fullmatch('[a-f0-9]{64}',proof['service_key']),'invalid-service-enrollment')
     addr=ipaddress.IPv4Address(proof['ip'])
     require(addr.is_global and not addr.is_multicast and not addr.is_reserved,'invalid-peer')
     return proof
@@ -331,11 +351,10 @@ def seed(path,port):
             require(old['port']==port,'enrollment-port-mismatch')
             previous=valid_proof(old['proof'])
             expected,expected_ip=previous['fingerprint'],previous['ip']
-            expected_binding=previous.get('binding')
             require(not old.get('peer_changed',False),'manual-reenrollment-required')
             require(time.time()>=old['last_wall'],'clock-rolled-back')
         except FileNotFoundError:
-            expected=expected_ip=expected_binding=None
+            expected=expected_ip=previous=None
         evidence=dict(phase='starting',tls_ok=0,tls_targets=[])
         try:
             proof=verified(expected,expected_ip,evidence=evidence,on_stage=lambda row:write_json(path/'seed-check.json',row))
@@ -343,7 +362,8 @@ def seed(path,port):
             if isinstance(exc,PeerChanged):
                 evidence['phase']='upstream-address-changed'
             raise SeedProofFailure(evidence) from None
-        require(expected_binding is None or proof['binding']==expected_binding,'manual-reenrollment-required')
+        require(not previous or 'binding' not in previous or
+                same_service(previous,proof.get('service_key'),proof['binding']),'manual-reenrollment-required')
         write_json(path/'cache.json',dict(port=port,proof=proof,last_wall=proof['observed_at']))
     return {'seeded':True,'port':port,'generation':proof['generation'],'max_age_s':MAX_AGE,
             'seed_proof':dict(evidence,phase='verified')}
@@ -404,7 +424,7 @@ class Resident(dns.NodeResolver):
         self.expected=proof['fingerprint']
         # Each request also evaluates the original observation and the persisted
         # high watermark. Rebuilding this encoder cannot renew address validity.
-        self.answerer=dns.NodeResolver(self.host,proof['ip'],max_age=MAX_AGE,ttl=8,
+        self.answerer=dns.NodeResolver(self.host,proof['ip'],max_age=MAX_AGE,ttl=ANSWER_TTL,
                                       observed_at=min(time.time(),proof['observed_at']))
         self.answerer.count=self.count
 
@@ -435,14 +455,14 @@ class Resident(dns.NodeResolver):
             self.readiness_reason='legacy-enrollment-requires-reseed'
             return 0
         try:
-            bound=runtime_binding()
+            service,bound=runtime_path()
         except (OSError,ValueError,RuntimeError) as exc:
             reason=str(exc)
             self.readiness_reason=reason if reason in {
                 'vpn-service-unavailable','wifi-link-unavailable','wifi-router-unavailable',
                 'wifi-router-identity-unavailable','wifi-router-identity-invalid'} else 'network-binding-unavailable'
             return 0
-        if bound!=self.proof['binding']:
+        if not same_service(self.proof,service,bound):
             self.readiness_reason='enrolled-network-mismatch'
             return 0
         mono=boot_seconds()
@@ -450,7 +470,12 @@ class Resident(dns.NodeResolver):
             self.readiness_reason='monotonic-clock-rolled-back'
             return 0
         remaining=expiry(self.proof,now,mono,self.boot,self.high)
-        self.readiness_reason='ready' if remaining>=1 else 'proof-expired'
+        if remaining<1:
+            self.readiness_reason='proof-expired'
+        elif bound!=self.proof['binding']:
+            self.readiness_reason='roaming-bootstrap-only'
+        else:
+            self.readiness_reason='ready'
         return remaining
 
     def answer(self,packet,proto):
@@ -459,7 +484,10 @@ class Resident(dns.NodeResolver):
                 remaining=self.remaining()
             except (OSError,RuntimeError):
                 remaining=0
-            if remaining>0:
+            if remaining>=1:
+                # This bound includes persisted time from the current boot. A
+                # caller's DNS cache must not outlive our observation.
+                self.answerer.ttl=min(ANSWER_TTL,int(remaining))
                 return self.answerer.answer(packet,proto)
             return refused(packet,self.host,lambda outcome:self.count(proto,outcome))
 
@@ -484,7 +512,9 @@ class Resident(dns.NodeResolver):
                 if new['ip']!=expected_ip:
                     raise PeerChanged('upstream-address-changed')
                 require(time.time()>=self.high and new['observed_at']>=self.proof['observed_at'] and
-                        (not self.poisoned or new['observed_at']>=self.high) and runtime_binding()==enrolled['binding'],
+                        (not self.poisoned or new['observed_at']>=self.high) and
+                        runtime_path()==(new['service_key'],new['binding']) and
+                        same_service(enrolled,new['service_key'],new['binding']),
                         'refresh-no-longer-valid')
                 high=max(self.high,new['observed_at'])
                 write_json(self.path/'cache.json',dict(port=self.port,proof=new,last_wall=high,
@@ -512,7 +542,9 @@ class Resident(dns.NodeResolver):
             if self.proof and self.high-self.persisted_wall>=30:
                 self.save()
             status=dict(pid=os.getpid(),port=self.port,instance=self.instance,alive=True,
-                        ready=remaining>=1,remaining_s=int(remaining),updated_at=time.time(),
+                        ready=self.readiness_reason=='ready' and remaining>=1,
+                        bootstrap_only=self.readiness_reason=='roaming-bootstrap-only',
+                        remaining_s=int(remaining),updated_at=time.time(),
                         generation=self.proof['generation'] if self.proof else None,counters=dict(self.counts),
                         readiness_reason=self.readiness_reason,last_refresh=self.last_refresh,
                         background_proof=dict(self.refresh_evidence),clock_fault=self.poisoned,peer_changed=self.peer_changed,
@@ -565,15 +597,17 @@ def serve(path,port,launchd=False):
         signal.signal(sig,lambda *_:stop.set())
     with exclusive(path), activated(launchd) as pair, Resident(path,port,pair) as worker:
         thread=None
-        next_refresh=0
+        last_attempt=None
         # Verify independently from the interactive seed on each new process.
         # A failed background attempt leaves the original cache deadline intact.
         while not stop.is_set():
-            worker.record()
-            if time.monotonic()>=next_refresh and (thread is None or not thread.is_alive()):
+            row=worker.record()
+            now=time.monotonic()
+            interval=ROAM_RETRY if row.get('bootstrap_only') is True else REFRESH
+            if (last_attempt is None or now-last_attempt>=interval) and (thread is None or not thread.is_alive()):
                 thread=threading.Thread(target=worker.refresh,daemon=True)
                 thread.start()
-                next_refresh=time.monotonic()+REFRESH
+                last_attempt=now
             stop.wait(HEARTBEAT)
         if thread is not None and thread.is_alive():
             thread.join(timeout=1)
